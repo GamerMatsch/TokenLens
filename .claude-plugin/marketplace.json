@@ -1,6 +1,6 @@
 {
   "name": "tokenlens-marketplace",
-  "owner": { "name": "TokenLens contributors" },
+  "owner": { "name": "TokenLens GamerMatsch / matschreal" },
   "description": "Local marketplace for the TokenLens token usage mod.",
   "plugins": [
     {
