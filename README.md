@@ -1,10 +1,10 @@
 # TokenLens
+## by GamerMatsch / matschreal
 
 TokenLens is a Claude Code mod that shows how many tokens you have used in the current session and in total across every session on this machine. In the Code tab of Claude Code Desktop it opens a side pane with charts. In the terminal it shows the same numbers as text.
 
 Everything runs locally. TokenLens makes no network requests, sends no telemetry and never calls the model. It reads only token counts and metadata from Claude Code's own transcript files, and never stores prompts, responses or tool output.
 
-## by GamerMatsch / matschreal
 
 ## What it shows
 
