@@ -1,0 +1,8 @@
+{
+  "name": "tokenlens",
+  "version": "0.2.0",
+  "author": { "name": "TokenLens contributors" },
+  "license": "MIT",
+  "description": "Token usage for the current session and all time, read locally from Claude Code transcripts.",
+  "types": "./types/index.d.ts"
+}

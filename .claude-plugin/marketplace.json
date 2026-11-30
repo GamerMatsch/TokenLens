@@ -1,0 +1,12 @@
+{
+  "name": "tokenlens-marketplace",
+  "owner": { "name": "TokenLens contributors" },
+  "description": "Local marketplace for the TokenLens token usage mod.",
+  "plugins": [
+    {
+      "name": "tokenlens",
+      "source": "./",
+      "description": "Token usage for the current session and all time, read locally from Claude Code transcripts."
+    }
+  ]
+}

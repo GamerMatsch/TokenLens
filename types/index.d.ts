@@ -1,5 +1,3 @@
-// TokenLens type contract: the scanner's JSON summary and the mod's $.state values.
-
 export type Totals = {
   input: number
   output: number
@@ -23,7 +21,46 @@ export type SessionSummary = {
   models: ModelTotals[]
 }
 
-export type DayPoint = { date: string; total: number; cacheRead: number; responses: number }
+export type Cell = null | 0 | [total: number, cacheRead: number, level: 1 | 2 | 3 | 4]
+
+export type GridGap = { noHourly: number; hiddenDays: number; hiddenTotal: number; unplaced: number }
+
+export type HourRow = { label: string; date?: string; total: number; cells: Cell[] }
+export type HourBlock = { date: string | null; label: string; total: number; rows: HourRow[] }
+
+export type HourGrid = { kind: 'hours'; slotMinutes: 10 | 60; blocks: HourBlock[]; total: number; missing?: GridGap }
+
+export type CalendarGrid = { kind: 'calendar'; start: string; weeks: Cell[][]; months: { week: number; label: string }[]; total: number }
+
+export type Grid = HourGrid | CalendarGrid
+
+export type RangeKey = 'session' | 'days7' | 'days30' | 'allTime'
+
+export type TopSession = Totals & { id: string; project: string | null; last: string | null }
+export type TopProject = Totals & { project: string }
+
+export type RangeView = {
+  key: RangeKey
+  title: string
+
+  headline: string
+  totals: Totals
+  models: ModelTotals[]
+  main: Totals
+  subagents: Totals
+  subagentCount: number
+  stats: { activeDays: number; busiestDay: { date: string; total: number } | null; averagePerActiveDay: number }
+
+  topSessions: TopSession[] | null
+  topProjects: TopProject[] | null
+
+  grid: Grid | null
+  notes: string[]
+}
+
+export type YearView = { year: number; total: number; cacheRead: number; grid: CalendarGrid }
+
+export type AllTimeView = RangeView & { years: YearView[]; defaultYear: number }
 
 export type Summary = {
   ok: true
@@ -38,9 +75,8 @@ export type Summary = {
     transcripts: number
     missingTranscripts: number
   }
-  history: { days: DayPoint[]; today: Totals; last7: Totals; last30: Totals }
-  topProjects: (Totals & { project: string })[]
-  topSessions: (Totals & { id: string; project: string | null; last: string | null })[]
+  history: { today: Totals; last7: Totals; last30: Totals }
+  ranges: { session: RangeView; days7: RangeView; days30: RangeView; allTime: AllTimeView }
   stats: {
     files?: number
     scannedFiles?: number
@@ -49,12 +85,12 @@ export type Summary = {
     replacedFiles?: number
     missingFiles?: number
     isBusy?: boolean
+    migration?: { backup: string | null; files: number; reread: number; withoutDetail: number } | null
     durationMs: number
     rootExists: boolean
   }
 }
 
-/** What the pane draws from: the last good summary plus the current phase. */
 export type View = {
   phase: 'idle' | 'loading' | 'error'
   summary: Summary | null
@@ -64,6 +100,12 @@ export type View = {
 
 declare module 'claude-code' {
   interface PluginState {
-    tokenlens: { view: Shaped<View> }
+    tokenlens: {
+      view: Shaped<View>
+
+      range: Shaped<RangeKey>
+
+      year: Shaped<number | null>
+    }
   }
 }

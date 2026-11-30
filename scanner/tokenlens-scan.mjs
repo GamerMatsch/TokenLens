@@ -1,34 +1,18 @@
 #!/usr/bin/env node
-// TokenLens scanner: reads Claude Code transcripts (~/.claude/projects/**/*.jsonl)
-// line by line, keeps a persistent ledger of token usage in ~/.claude/tokenlens/,
-// and prints a compact JSON summary to stdout.
-//
-// Privacy: only metadata (ids, timestamps, model names, cwd, token counts) is read
-// from each line. Message content is never stored or printed. No network access.
-//
-// Usage:
-//   node tokenlens-scan.mjs scan    [--session <id>] [--root <dir>] [--ledger <dir>] [--days <n>]
-//   node tokenlens-scan.mjs rebuild [--session <id>] [--root <dir>] [--ledger <dir>]
-//   node tokenlens-scan.mjs summary [--session <id>] [--ledger <dir>]
-//
-// Exit codes: 0 ok, 1 error (JSON `{ ok: false, error }` on stdout), 2 usage error.
-
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-export const LEDGER_VERSION = 1
-const CHUNK = 1 << 20 // 1 MiB read chunks
+export const LEDGER_VERSION = 2
+const SLOT_MS = 600_000
+const CHUNK = 1 << 20
 const LOCK_STALE_MS = 120_000
 const LOCK_WAIT_MS = 25_000
 const PARTIAL_LINE_GRACE_MS = 5 * 60_000
 const USAGE_MARKER = Buffer.from('"usage"')
 const NEWLINE = 0x0a
 
-// ---------------------------------------------------------------- totals
-
-// A totals vector: [input, output, cacheWrite, cacheRead, responses]
 const zero = () => [0, 0, 0, 0, 0]
 const addInto = (a, b) => {
   for (let i = 0; i < 5; i++) a[i] += b[i]
@@ -48,27 +32,34 @@ export const totalsObject = t => ({
 })
 const sumOf = t => t[0] + t[1] + t[2] + t[3]
 
-// ---------------------------------------------------------------- paths
-
 function configDir() {
   return process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude')
 }
 
-/** Local calendar date (YYYY-MM-DD) of an ISO timestamp, in the machine's time zone. */
 export function localDay(ts) {
   const d = new Date(ts)
   if (Number.isNaN(d.getTime())) return null
+  return dayKeyOf(d)
+}
+
+function dayKeyOf(d) {
   const m = String(d.getMonth() + 1).padStart(2, '0')
   const day = String(d.getDate()).padStart(2, '0')
   return `${d.getFullYear()}-${m}-${day}`
 }
 
-/**
- * Classifies a transcript path relative to the projects root:
- *   <projectDir>/<sessionId>.jsonl                          main transcript
- *   <projectDir>/<sessionId>/subagents/agent-<id>.jsonl     subagent transcript
- * Works with any platform separator.
- */
+export const slotOf = ms => Math.floor(ms / SLOT_MS)
+
+function dayDate(key) {
+  const [y, m, d] = key.split('-').map(Number)
+  return new Date(y, m - 1, d)
+}
+
+export function addDays(key, n) {
+  const d = dayDate(key)
+  return dayKeyOf(new Date(d.getFullYear(), d.getMonth(), d.getDate() + n))
+}
+
 export function classify(root, file) {
   const parts = path.relative(root, file).split(/[\\/]+/)
   const projectDir = parts[0] ?? ''
@@ -109,8 +100,6 @@ function listTranscripts(root) {
   return out
 }
 
-// ---------------------------------------------------------------- io helpers
-
 function readJson(file, fallback) {
   try {
     return JSON.parse(fs.readFileSync(file, 'utf8'))
@@ -120,7 +109,6 @@ function readJson(file, fallback) {
   }
 }
 
-/** Writes a file atomically: temp file in the same folder, fsync, rename. */
 export function writeAtomic(file, data) {
   const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
   const fd = fs.openSync(tmp, 'w')
@@ -133,7 +121,6 @@ export function writeAtomic(file, data) {
   try {
     fs.renameSync(tmp, file)
   } catch (err) {
-    // Windows can refuse a rename over a file another process has open: retry once.
     if (err.code === 'EPERM' || err.code === 'EACCES') {
       sleep(50)
       fs.renameSync(tmp, file)
@@ -150,8 +137,6 @@ function sleep(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 }
 
-// ---------------------------------------------------------------- lock
-
 function pidAlive(pid) {
   try {
     process.kill(pid, 0)
@@ -161,7 +146,6 @@ function pidAlive(pid) {
   }
 }
 
-/** Exclusive lock via O_EXCL create; breaks locks that are stale or whose owner died. */
 export function acquireLock(dir, waitMs = LOCK_WAIT_MS) {
   const lock = path.join(dir, 'ledger.lock')
   const deadline = Date.now() + waitMs
@@ -204,8 +188,6 @@ export function acquireLock(dir, waitMs = LOCK_WAIT_MS) {
   }
 }
 
-// ---------------------------------------------------------------- ledger
-
 function emptyLedger() {
   return {
     version: LEDGER_VERSION,
@@ -234,20 +216,16 @@ function emptyFileRecord(n, info) {
     isMissing: false,
     models: {},
     days: {},
+
+    buckets: {},
+    noHourly: {},
   }
 }
 
-/**
- * Loads the ledger and its seen-ID list. seen-<gen>.txt holds one "fileN id" per
- * line; only the first `seenCount` lines are trusted (a crash between appending
- * IDs and committing the ledger leaves extra lines, which are dropped here).
- */
 function loadLedger(dir) {
   const ledger = readJson(path.join(dir, 'ledger.json'), null) ?? emptyLedger()
-  if (ledger.version !== LEDGER_VERSION) {
-    throw new Error(`unsupported ledger version ${ledger.version}; run /tokens rebuild after upgrading`)
-  }
-  const seen = new Map() // id -> fileN
+  checkVersion(ledger)
+  const seen = new Map()
   const seenFile = path.join(dir, `seen-${ledger.seenGen}.txt`)
   let text = ''
   try {
@@ -267,11 +245,108 @@ function loadLedger(dir) {
     count++
   }
   if (start < text.length || count !== ledger.seenCount) {
-    // Drop uncommitted tail (or repair a short file) by rewriting from what we trust.
     ledger.seenCount = count
     rewriteSeenSameGen(dir, ledger, seen)
   }
   return { ledger, seen }
+}
+
+function checkVersion(ledger) {
+  if (ledger.version === 1 || ledger.version === LEDGER_VERSION) return
+  throw new Error(`ledger version ${ledger.version} was written by a newer TokenLens; update the mod (nothing was changed)`)
+}
+
+function peekLedger(dir) {
+  const ledger = readJson(path.join(dir, 'ledger.json'), null) ?? emptyLedger()
+  checkVersion(ledger)
+  return ledger
+}
+
+function backupV1(dir, raw) {
+  const name = `backup-v1-${new Date().toISOString().replace(/[:.]/g, '-')}`
+  const tmp = path.join(dir, `${name}.tmp-${process.pid}`)
+  fs.mkdirSync(tmp, { recursive: true })
+  const files = ['ledger.json', `seen-${raw.seenGen}.txt`]
+  for (const f of files) {
+    const src = path.join(dir, f)
+    if (!fs.existsSync(src)) continue
+    fs.copyFileSync(src, path.join(tmp, f))
+    const fd = fs.openSync(path.join(tmp, f), 'r')
+    try {
+      fs.fsyncSync(fd)
+    } finally {
+      fs.closeSync(fd)
+    }
+  }
+  fs.renameSync(tmp, path.join(dir, name))
+  return name
+}
+
+const dayVec = models => {
+  const t = zero()
+  for (const v of Object.values(models)) addInto(t, v)
+  return t
+}
+
+export function migrateV1(ledger, seen, now = Date.now()) {
+  const report = { files: 0, reread: 0, withoutDetail: 0 }
+  for (const [file, rec] of Object.entries(ledger.files)) {
+    report.files++
+    rec.buckets = {}
+    rec.noHourly = {}
+    const readDays = {}
+    const readBuckets = {}
+    if (rec.offset > 0) {
+      try {
+        const st = fs.statSync(file)
+        const counted = new Set()
+        readLines(
+          file,
+          0,
+          Math.min(st.size, rec.offset),
+          0,
+          line => {
+            if (line.indexOf(USAGE_MARKER) < 0) return
+            let obj
+            try {
+              obj = JSON.parse(line.toString('utf8'))
+            } catch {
+              return
+            }
+            const u = usageOf(obj)
+            if (!u || !u.ts || seen.get(u.id) !== rec.n || counted.has(u.id)) return
+            counted.add(u.id)
+            const ms = Date.parse(u.ts)
+            const day = localDay(u.ts)
+            if (!day || !Number.isFinite(ms)) return
+            addInto((readDays[day] ??= zero()), u.t)
+            bump((readBuckets[day] ??= {}), slotOf(ms), u.t)
+          },
+          now,
+        )
+        report.reread++
+      } catch {}
+    }
+    let isPartial = false
+    for (const [day, models] of Object.entries(rec.days)) {
+      const stored = dayVec(models)
+      const got = readDays[day]
+      if (got && got.every((v, i) => v <= stored[i])) {
+        Object.assign(rec.buckets, readBuckets[day])
+        const rest = subInto(stored, got)
+        if (rest.some(v => v !== 0)) {
+          rec.noHourly[day] = rest
+          isPartial = true
+        }
+      } else {
+        rec.noHourly[day] = stored
+        isPartial = true
+      }
+    }
+    if (isPartial) report.withoutDetail++
+  }
+  ledger.version = LEDGER_VERSION
+  return report
 }
 
 function serializeSeen(seen) {
@@ -285,11 +360,6 @@ function rewriteSeenSameGen(dir, ledger, seen) {
   ledger.seenCount = seen.size
 }
 
-/**
- * Commits a scan. Appending (the common case) adds new lines to the current
- * seen file, then writes the ledger. A rewrite (rebuild or a replaced file)
- * writes a new generation file and switches the ledger to it in one rename.
- */
 function commit(dir, ledger, seen, appended, needsRewrite) {
   ledger.updatedAt = new Date().toISOString()
   if (needsRewrite) {
@@ -316,12 +386,6 @@ function commit(dir, ledger, seen, appended, needsRewrite) {
   writeAtomic(path.join(dir, 'ledger.json'), JSON.stringify(ledger))
 }
 
-// ---------------------------------------------------------------- parsing
-
-/**
- * Extracts the usage record of one transcript line, or null. Reads only
- * metadata fields; content is never touched beyond JSON parsing.
- */
 export function usageOf(obj) {
   if (!obj || obj.type !== 'assistant') return null
   const msg = obj.message
@@ -334,7 +398,7 @@ export function usageOf(obj) {
     num(u.cache_read_input_tokens),
     1,
   ]
-  if (sumOf(t) === 0) return null // synthetic or empty responses
+  if (sumOf(t) === 0) return null
   const id = (typeof msg.id === 'string' && msg.id) || (typeof obj.requestId === 'string' && `req:${obj.requestId}`) || (typeof obj.uuid === 'string' && `uuid:${obj.uuid}`)
   if (!id) return null
   return {
@@ -349,12 +413,6 @@ export function usageOf(obj) {
 
 const num = v => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0)
 
-/**
- * Reads complete lines of `file` from byte `offset`. Calls `onLine(buf)` for
- * each complete line and returns the offset after the last newline consumed.
- * A trailing line without newline is left for the next scan unless the file has
- * been quiet for a while and the line parses (a writer that died mid-session).
- */
 function readLines(file, offset, size, mtimeMs, onLine, now) {
   const fd = fs.openSync(file, 'r')
   let pos = offset
@@ -396,8 +454,6 @@ function readLines(file, offset, size, mtimeMs, onLine, now) {
   return consumed
 }
 
-// ---------------------------------------------------------------- scanning
-
 function bump(map, key, t) {
   addInto((map[key] ??= zero()), t)
 }
@@ -406,18 +462,17 @@ function removeFileIds(seen, n) {
   for (const [id, owner] of seen) if (owner === n) seen.delete(id)
 }
 
-/**
- * Scans transcripts under `root` into the ledger. `rebuild` reprocesses every
- * transcript that still exists from byte 0 while keeping the records (and seen
- * IDs) of transcripts that no longer exist.
- */
-export function scan({ root, ledgerDir, rebuild = false, now = Date.now() }) {
+export function scan({ root, ledgerDir, rebuild = false, now = Date.now(), failBeforeCommit = false }) {
   fs.mkdirSync(ledgerDir, { recursive: true })
   const release = acquireLock(ledgerDir)
-  if (!release) return { ledger: loadLedger(ledgerDir).ledger, stats: { isBusy: true } }
+  if (!release) return { ledger: peekLedger(ledgerDir), stats: { isBusy: true } }
   try {
+    const raw = readJson(path.join(ledgerDir, 'ledger.json'), null)
+    if (raw) checkVersion(raw)
+    const backup = raw && raw.version === 1 ? backupV1(ledgerDir, raw) : null
     const { ledger, seen } = loadLedger(ledgerDir)
-    const stats = { files: 0, scannedFiles: 0, newResponses: 0, malformedLines: 0, replacedFiles: 0, missingFiles: 0, isBusy: false }
+    const stats = { files: 0, scannedFiles: 0, newResponses: 0, malformedLines: 0, replacedFiles: 0, missingFiles: 0, isBusy: false, migration: null }
+    if (ledger.version === 1) stats.migration = { backup, ...migrateV1(ledger, seen, now) }
     let needsRewrite = rebuild
     const appended = []
 
@@ -430,8 +485,6 @@ export function scan({ root, ledgerDir, rebuild = false, now = Date.now() }) {
       if (rec.isMissing) stats.missingFiles++
     }
 
-    // Stat everything first, so rebuild can process files oldest first: the
-    // original of a resumed or forked session then claims its responses.
     const entries = []
     for (const file of found) {
       let st
@@ -456,7 +509,6 @@ export function scan({ root, ledgerDir, rebuild = false, now = Date.now() }) {
       let rec = ledger.files[file]
       const ino = st.ino ? String(st.ino) : null
       if (rec && (st.size < rec.offset || (rec.ino && ino && rec.ino !== ino))) {
-        // Truncated or replaced: forget what this file contributed and read it again.
         removeFileIds(seen, rec.n)
         needsRewrite = true
         stats.replacedFiles++
@@ -499,6 +551,7 @@ export function scan({ root, ledgerDir, rebuild = false, now = Date.now() }) {
           if (day) {
             const dm = (rec.days[day] ??= {})
             bump(dm, u.model, u.t)
+            bump((rec.buckets ??= {}), slotOf(Date.parse(u.ts)), u.t)
             if (!rec.first || u.ts < rec.first) rec.first = u.ts
             if (!rec.last || u.ts > rec.last) rec.last = u.ts
           }
@@ -509,6 +562,7 @@ export function scan({ root, ledgerDir, rebuild = false, now = Date.now() }) {
       rec.mtimeMs = st.mtimeMs
     }
 
+    if (failBeforeCommit) throw new Error('simulated crash before commit')
     commit(ledgerDir, ledger, seen, appended, needsRewrite)
     return { ledger, stats }
   } finally {
@@ -516,130 +570,320 @@ export function scan({ root, ledgerDir, rebuild = false, now = Date.now() }) {
   }
 }
 
-// ---------------------------------------------------------------- summary
+const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
 
-function shortProject(rec) {
-  if (rec.project) return rec.project
-  return rec.projectDir || 'unknown'
+export const MAX_SESSION_DAYS = 7
+
+function compact(n) {
+  const abs = Math.abs(n)
+  const fmt = (v, unit) => `${(v >= 100 ? v.toFixed(0) : v.toFixed(1)).replace(/\.0$/, '')}${unit}`
+  if (abs >= 1e12) return fmt(n / 1e12, 'T')
+  if (abs >= 1e9) return fmt(n / 1e9, 'B')
+  if (abs >= 1e6) return fmt(n / 1e6, 'M')
+  if (abs >= 1e3) return fmt(n / 1e3, 'K')
+  return String(Math.round(n))
 }
 
-/** Builds the JSON summary the mod renders. Pure: reads only the ledger. */
-export function summarize(ledger, { sessionId = null, days = 30, now = Date.now() } = {}) {
-  const all = zero()
-  const allModels = {}
-  const sessions = new Map()
-  const dayTotals = {}
+export function dayLabel(key) {
+  const d = dayDate(key)
+  return `${WEEKDAYS[d.getDay()]} ${d.getDate()} ${MONTHS[d.getMonth()]}`
+}
+
+export function levelsFor(values) {
+  const nz = values.filter(v => v > 0).sort((a, b) => a - b)
+  if (nz.length === 0) return () => 0
+  if (nz[0] === nz[nz.length - 1]) return v => (v > 0 ? 4 : 0)
+  const q = p => nz[Math.floor(p * (nz.length - 1))]
+  const q1 = q(0.25)
+  const q2 = q(0.5)
+  const q3 = q(0.75)
+  return v => (v <= 0 ? 0 : v <= q1 ? 1 : v <= q2 ? 2 : v <= q3 ? 3 : 4)
+}
+
+function finishCells(raw) {
+  const level = levelsFor(raw.filter(Boolean).map(c => c[0]))
+  return c => (c === null ? null : c[0] > 0 ? [c[0], c[1], level(c[0])] : 0)
+}
+
+const recBuckets = rec => rec.buckets ?? {}
+
+const recNoHourly = rec => {
+  if (rec.buckets) return rec.noHourly ?? {}
+  const out = {}
+  for (const [d, models] of Object.entries(rec.days)) out[d] = dayVec(models)
+  return out
+}
+
+function collect(recs, window) {
+  const c = { totals: zero(), models: {}, main: zero(), sub: zero(), agents: 0, perDay: {}, perSession: new Map(), recs: [] }
+  for (const rec of recs) {
+    const ft = zero()
+    if (window) {
+      for (const [d, models] of Object.entries(rec.days)) {
+        if (d < window.from || d > window.to) continue
+        for (const [m, t] of Object.entries(models)) {
+          addInto(ft, t)
+          bump(c.models, m, t)
+        }
+        bump(c.perDay, d, dayVec(models))
+      }
+    } else {
+      for (const [m, t] of Object.entries(rec.models)) {
+        addInto(ft, t)
+        bump(c.models, m, t)
+      }
+      for (const [d, models] of Object.entries(rec.days)) bump(c.perDay, d, dayVec(models))
+    }
+    if (ft[4] === 0 && sumOf(ft) === 0) continue
+    addInto(c.totals, ft)
+    addInto(rec.isSub ? c.sub : c.main, ft)
+    if (rec.isSub) c.agents++
+    addInto(c.perSession.get(rec.sessionId) ?? c.perSession.set(rec.sessionId, zero()).get(rec.sessionId), ft)
+    c.recs.push(rec)
+  }
+  return c
+}
+
+const modelsList = obj =>
+  Object.entries(obj)
+    .map(([model, t]) => ({ model, ...totalsObject(t) }))
+    .sort((a, b) => b.total - a.total)
+
+function dayStats(perDay) {
+  let active = 0
+  let sum = 0
+  let busiest = null
+  for (const [date, t] of Object.entries(perDay)) {
+    const total = sumOf(t)
+    if (total <= 0) continue
+    active++
+    sum += total
+    if (!busiest || total > busiest.total || (total === busiest.total && date > busiest.date)) busiest = { date, total }
+  }
+  return { activeDays: active, busiestDay: busiest, averagePerActiveDay: active ? Math.round(sum / active) : 0 }
+}
+
+function baseRange(key, title, headline, c, info, withTops) {
+  let topSessions = null
+  let topProjects = null
+  if (withTops) {
+    const rows = [...c.perSession.entries()].map(([id, t]) => ({ id, project: info.get(id)?.project ?? null, last: info.get(id)?.last ?? null, ...totalsObject(t) }))
+    topSessions = rows
+      .filter(s => s.responses > 0)
+      .sort((a, b) => b.total - a.total)
+      .slice(0, 5)
+    const projects = new Map()
+    for (const [id, t] of c.perSession) {
+      const p = info.get(id)?.project ?? 'unknown'
+      addInto(projects.get(p) ?? projects.set(p, zero()).get(p), t)
+    }
+    topProjects = [...projects.entries()]
+      .map(([project, t]) => ({ project, ...totalsObject(t) }))
+      .filter(p => p.responses > 0)
+      .sort((a, b) => b.total - a.total)
+      .slice(0, 5)
+  }
+  return {
+    key,
+    title,
+    headline,
+    totals: totalsObject(c.totals),
+    models: modelsList(c.models),
+    main: totalsObject(c.main),
+    subagents: totalsObject(c.sub),
+    subagentCount: c.agents,
+    stats: dayStats(c.perDay),
+    topSessions,
+    topProjects,
+    grid: null,
+    notes: [],
+  }
+}
+
+function hourGrid(recs, dayKeys, slotMinutes) {
+  const nRows = slotMinutes === 10 ? 6 : 1
+  const index = new Map(dayKeys.map(k => [k, Array.from({ length: nRows }, () => Array.from({ length: 24 }, () => [0, 0]))]))
+  if (dayKeys.length > 0) {
+    const sorted = [...dayKeys].sort()
+    const lo = slotOf(dayDate(sorted[0]).getTime())
+    const hi = slotOf(dayDate(addDays(sorted[sorted.length - 1], 1)).getTime())
+    for (const rec of recs) {
+      for (const [k, v] of Object.entries(recBuckets(rec))) {
+        const s = Number(k)
+        if (s < lo || s >= hi) continue
+        const d = new Date(s * SLOT_MS)
+        const rows = index.get(dayKeyOf(d))
+        if (!rows) continue
+        const cell = rows[nRows === 6 ? Math.floor(d.getMinutes() / 10) : 0][d.getHours()]
+        cell[0] += sumOf(v)
+        cell[1] += v[3]
+      }
+    }
+  }
+  const finish = finishCells([...index.values()].flat(2))
+  const rowOf = (label, cells, date) => {
+    const out = cells.map(finish)
+    return { label, ...(date ? { date } : {}), total: cells.reduce((n, c) => n + c[0], 0), cells: out }
+  }
+  let blocks
+  if (nRows === 6) {
+    blocks = dayKeys.map(k => {
+      const rows = index.get(k).map((cells, i) => rowOf(`:${i}0`, cells))
+      return { date: k, label: dayLabel(k), total: rows.reduce((n, r) => n + r.total, 0), rows }
+    })
+  } else {
+    const rows = dayKeys.map(k => rowOf(dayLabel(k), index.get(k)[0], k))
+    blocks = [{ date: null, label: '', total: rows.reduce((n, r) => n + r.total, 0), rows }]
+  }
+  return { kind: 'hours', slotMinutes, blocks, total: blocks.reduce((n, b) => n + b.total, 0) }
+}
+
+function calendarGrid(perDay, from, to, today) {
+  const start = addDays(from, -dayDate(from).getDay())
+  const raw = []
+  const months = []
+  let key = start
+  for (let w = 0; key <= to; w++) {
+    const week = []
+    for (let i = 0; i < 7; i++) {
+      if (key < from || key > to) week.push(null)
+      else if (key > today) week.push([0, 0])
+      else {
+        const t = perDay[key]
+        week.push(t ? [sumOf(t), t[3]] : [0, 0])
+      }
+      if (key >= from && key <= to && key.endsWith('-01')) months.push({ week: w, label: MONTHS[Number(key.slice(5, 7)) - 1] })
+      key = addDays(key, 1)
+    }
+    raw.push(week)
+  }
+  if (months.length === 0 || months[0].week > 1) months.unshift({ week: 0, label: MONTHS[Number(from.slice(5, 7)) - 1] })
+  const finish = finishCells(raw.flat())
+  const weeks = raw.map(w => w.map(finish))
+  const total = raw.flat().reduce((n, c) => n + (c ? c[0] : 0), 0)
+  return { kind: 'calendar', start, weeks, months, total }
+}
+
+const sumNoHourly = (recs, days) => {
+  const set = new Set(days)
+  let n = 0
+  for (const rec of recs) for (const [d, t] of Object.entries(recNoHourly(rec))) if (set.has(d)) n += sumOf(t)
+  return n
+}
+
+function gridNotes(range, grid, noHourly, hidden) {
+  const notes = []
+  if (hidden.days > 0) notes.push(`${hidden.days} older day${hidden.days === 1 ? '' : 's'} of this session not shown (${compact(hidden.total)} tokens).`)
+  if (noHourly > 0) notes.push(`${compact(noHourly)} tokens in this range have no hourly detail (older records of deleted transcripts), so the grid shows less than the total.`)
+  const unplaced = range.totals.total - grid.total - noHourly - hidden.total
+  if (unplaced !== 0) notes.push(`${compact(Math.abs(unplaced))} tokens are not placed in the grid (missing timestamps or a time zone change).`)
+  grid.missing = { noHourly, hiddenDays: hidden.days, hiddenTotal: hidden.total, unplaced }
+  return notes
+}
+
+export function summarize(ledger, { sessionId = null, now = Date.now() } = {}) {
+  const recs = Object.values(ledger.files)
+  const today = dayKeyOf(new Date(now))
+
+  const info = new Map()
   let earliest = null
   let missing = 0
-
-  for (const rec of Object.values(ledger.files)) {
+  for (const rec of recs) {
     if (rec.isMissing) missing++
-    const ft = zero()
-    for (const [m, t] of Object.entries(rec.models)) {
-      addInto(ft, t)
-      bump(allModels, m, t)
-    }
-    addInto(all, ft)
-    for (const [d, models] of Object.entries(rec.days)) {
-      for (const t of Object.values(models)) bump(dayTotals, d, t)
-    }
     if (rec.first && (!earliest || rec.first < earliest)) earliest = rec.first
-
-    let s = sessions.get(rec.sessionId)
-    if (!s) {
-      s = { id: rec.sessionId, project: null, main: zero(), sub: zero(), models: {}, first: null, last: null, agents: 0 }
-      sessions.set(rec.sessionId, s)
-    }
-    addInto(rec.isSub ? s.sub : s.main, ft)
-    if (rec.isSub && ft[4] > 0) s.agents++
-    for (const [m, t] of Object.entries(rec.models)) bump(s.models, m, t)
+    let s = info.get(rec.sessionId)
+    if (!s) info.set(rec.sessionId, (s = { project: null, first: null, last: null }))
     if (!rec.isSub || !s.project) s.project = rec.project ?? s.project
-    if (!s.project) s.project = shortProject(rec)
+    if (!s.project) s.project = rec.project || rec.projectDir || 'unknown'
     if (rec.first && (!s.first || rec.first < s.first)) s.first = rec.first
     if (rec.last && (!s.last || rec.last > s.last)) s.last = rec.last
   }
 
-  for (const s of sessions.values()) s.total = addInto(addInto(zero(), s.main), s.sub)
-
-  const modelsList = obj =>
-    Object.entries(obj)
-      .map(([model, t]) => ({ model, ...totalsObject(t) }))
-      .sort((a, b) => b.total - a.total)
-
-  // History: the last `days` local days, zero-filled, oldest first.
-  const history = []
-  const today = new Date(now)
-  for (let i = days - 1; i >= 0; i--) {
-    const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() - i)
-    const key = localDay(d.toISOString())
-    const t = dayTotals[key] ?? zero()
-    history.push({ date: key, total: sumOf(t), cacheRead: t[3], responses: t[4] })
-  }
-  const windowSum = n => {
-    const t = zero()
-    for (let i = 0; i < n; i++) {
-      const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() - i)
-      const v = dayTotals[localDay(d.toISOString())]
-      if (v) addInto(t, v)
-    }
-    return totalsObject(t)
+  const sessionRecs = sessionId ? recs.filter(r => r.sessionId === sessionId) : []
+  const sc = collect(sessionRecs, null)
+  const session = baseRange('session', 'Session', 'in this session', sc, info, false)
+  {
+    const active = Object.keys(sc.perDay)
+      .filter(d => sumOf(sc.perDay[d]) > 0)
+      .sort()
+      .reverse()
+    const shown = active.slice(0, MAX_SESSION_DAYS)
+    const hiddenDays = active.slice(MAX_SESSION_DAYS)
+    session.grid = hourGrid(sessionRecs, shown, 10)
+    session.notes = gridNotes(session, session.grid, sumNoHourly(sessionRecs, shown), {
+      days: hiddenDays.length,
+      total: hiddenDays.reduce((n, d) => n + sumOf(sc.perDay[d]), 0),
+    })
   }
 
-  const projectTotals = new Map()
-  for (const s of sessions.values()) {
-    const key = s.project ?? 'unknown'
-    addInto(projectTotals.get(key) ?? projectTotals.set(key, zero()).get(key), s.total)
+  const from7 = addDays(today, -6)
+  const c7 = collect(recs, { from: from7, to: today })
+  const days7 = baseRange('days7', '7 Days', 'in the last 7 days', c7, info, true)
+  {
+    const keys = Array.from({ length: 7 }, (_, i) => addDays(from7, i))
+    days7.grid = hourGrid(c7.recs, keys, 60)
+    days7.notes = gridNotes(days7, days7.grid, sumNoHourly(c7.recs, keys), { days: 0, total: 0 })
   }
 
-  const current = sessionId ? sessions.get(sessionId) : null
-  const sessionsWithUsage = [...sessions.values()].filter(s => s.total[4] > 0)
+  const from30 = addDays(today, -29)
+  const c30 = collect(recs, { from: from30, to: today })
+  const days30 = baseRange('days30', '30 Days', 'in the last 30 days', c30, info, true)
+  days30.grid = calendarGrid(c30.perDay, from30, today, today)
+
+  const ca = collect(recs, null)
+  const allTimeRange = baseRange('allTime', 'All Time', 'all time', ca, info, true)
+  const yearSet = new Set()
+  for (const [d, t] of Object.entries(ca.perDay)) if (sumOf(t) > 0) yearSet.add(Number(d.slice(0, 4)))
+  const years = [...yearSet]
+    .sort((a, b) => b - a)
+    .map(year => {
+      const grid = calendarGrid(ca.perDay, `${year}-01-01`, `${year}-12-31`, today)
+      let cacheRead = 0
+      for (const [d, t] of Object.entries(ca.perDay)) if (d.startsWith(`${year}-`)) cacheRead += t[3]
+      return { year, total: grid.total, cacheRead, grid }
+    })
+  const thisYear = Number(today.slice(0, 4))
+  allTimeRange.years = years
+  allTimeRange.defaultYear = yearSet.has(thisYear) || years.length === 0 ? thisYear : years[0].year
+  const inYears = years.reduce((n, y) => n + y.total, 0)
+  if (allTimeRange.totals.total > inYears) {
+    allTimeRange.notes.push(`${compact(allTimeRange.totals.total - inYears)} tokens have no usable timestamp and are in no year's grid.`)
+  }
+
+  const current = sessionId ? info.get(sessionId) : null
+  const sessionsWithUsage = [...ca.perSession.values()].filter(t => t[4] > 0).length
+  const todayTotals = ca.perDay[today] ?? zero()
 
   return {
     ok: true,
     ledgerVersion: ledger.version,
     updatedAt: ledger.updatedAt,
     session: sessionId
-      ? current
-        ? {
-            id: current.id,
-            project: current.project,
-            first: current.first,
-            last: current.last,
-            totals: totalsObject(current.total),
-            main: totalsObject(current.main),
-            subagents: totalsObject(current.sub),
-            subagentCount: current.agents,
-            models: modelsList(current.models),
-          }
-        : { id: sessionId, project: null, first: null, last: null, totals: totalsObject(zero()), main: totalsObject(zero()), subagents: totalsObject(zero()), subagentCount: 0, models: [] }
+      ? {
+          id: sessionId,
+          project: current?.project ?? null,
+          first: current?.first ?? null,
+          last: current?.last ?? null,
+          totals: session.totals,
+          main: session.main,
+          subagents: session.subagents,
+          subagentCount: session.subagentCount,
+          models: session.models,
+        }
       : null,
     allTime: {
-      totals: totalsObject(all),
-      models: modelsList(allModels),
-      sessions: sessionsWithUsage.length,
+      totals: allTimeRange.totals,
+      models: allTimeRange.models,
+      sessions: sessionsWithUsage,
       earliest,
-      transcripts: Object.keys(ledger.files).length,
+      transcripts: recs.length,
       missingTranscripts: missing,
     },
-    history: {
-      days: history,
-      today: windowSum(1),
-      last7: windowSum(7),
-      last30: windowSum(30),
-    },
-    topProjects: [...projectTotals.entries()]
-      .map(([project, t]) => ({ project, ...totalsObject(t) }))
-      .filter(p => p.responses > 0)
-      .sort((a, b) => b.total - a.total)
-      .slice(0, 5),
-    topSessions: sessionsWithUsage
-      .map(s => ({ id: s.id, project: s.project, last: s.last, ...totalsObject(s.total) }))
-      .sort((a, b) => b.total - a.total)
-      .slice(0, 5),
+    history: { today: totalsObject(todayTotals), last7: days7.totals, last30: days30.totals },
+    ranges: { session, days7, days30, allTime: allTimeRange },
   }
 }
-
-// ---------------------------------------------------------------- cli
 
 function parseArgs(argv) {
   const [cmd, ...rest] = argv
@@ -668,18 +912,16 @@ export function main(argv) {
   }
   const root = opts.root ?? path.join(configDir(), 'projects')
   const ledgerDir = opts.ledger ?? path.join(configDir(), 'tokenlens')
-  const days = Math.min(366, Math.max(1, Number(opts.days ?? 30) || 30))
   const started = Date.now()
   try {
     let ledger
     let stats = null
     if (opts.cmd === 'summary') {
-      fs.mkdirSync(ledgerDir, { recursive: true })
-      ledger = readJson(path.join(ledgerDir, 'ledger.json'), null) ?? emptyLedger()
+      ledger = peekLedger(ledgerDir)
     } else {
       ;({ ledger, stats } = scan({ root, ledgerDir, rebuild: opts.cmd === 'rebuild' }))
     }
-    const out = summarize(ledger, { sessionId: opts.session ?? null, days })
+    const out = summarize(ledger, { sessionId: opts.session ?? null })
     out.stats = { ...stats, durationMs: Date.now() - started, rootExists: fs.existsSync(root) }
     process.stdout.write(JSON.stringify(out) + '\n')
     return 0

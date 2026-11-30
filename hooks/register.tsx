@@ -1,28 +1,31 @@
-// TokenLens: token usage for the current session and all time.
-//
-// Transcripts are the single source of truth. Events (session start, the end of
-// every turn, /tokens) only trigger the scanner script, which reads transcripts
-// incrementally into a ledger and prints a JSON summary. Nothing here calls the
-// model, and nothing leaves the machine.
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Summary, View } from '../types'
+import type { RangeKey, Summary, View } from '../types'
 import { statusLine, textReport } from './format'
-import { paneTree } from './view'
+import { RANGES, paneTree } from './view'
 
 const PANE = 'tokenlens'
 const TITLE = 'TokenLens'
-const view = atom({ plugin: 'tokenlens', key: 'view' } as const, { phase: 'loading', summary: null, error: null, scannedAt: null }, { shape: 'view-1' })
+
+const view = atom({ plugin: 'tokenlens', key: 'view' } as const, { phase: 'loading', summary: null, error: null, scannedAt: null }, { shape: 'view-2' })
+const range = atom({ plugin: 'tokenlens', key: 'range' } as const, 'session', { shape: 'range-1' })
+const year = atom({ plugin: 'tokenlens', key: 'year' } as const, null, { shape: 'year-1' })
+const STORE_RANGE = 'range'
+
+const isRange = (v: unknown): v is RangeKey => RANGES.some(r => r.key === v)
+
+async function selectRange($: EngineInterface, next: RangeKey): Promise<void> {
+  await update($, range, () => next)
+  await $.store.set(STORE_RANGE, next).catch(err => $.ui.log(`could not remember the range: ${err instanceof Error ? err.message : String(err)}`))
+}
 
 type Mode = 'scan' | 'rebuild'
 
-// Module state: the scan in flight and whether another was asked for meanwhile.
 let inFlight: Promise<void> | null = null
 let pending: Mode | null = null
 let nodeBinary: string | null = null
 
-/** Node executables to try, in order. The desktop app can start with a short PATH. */
 async function nodeCandidates($: EngineInterface): Promise<string[]> {
   const fromEnv = await $.env.get('TOKENLENS_NODE')
   const info = await $.session.info().catch(() => null)
@@ -62,7 +65,6 @@ async function runScanner($: EngineInterface, mode: Mode): Promise<Summary> {
   throw new Error(`${lastError}. Install Node.js 18+ or set TOKENLENS_NODE to its path.`)
 }
 
-/** Runs a scan now, or queues one behind the scan in flight. Never throws. */
 function refresh($: EngineInterface, mode: Mode = 'scan'): Promise<void> {
   if (inFlight) {
     if (pending !== 'rebuild') pending = mode
@@ -97,6 +99,12 @@ export const register: Register = on => {
     $.ui.status(statusLine(null))
     void refresh($)
     try {
+      const stored = await $.store.get(STORE_RANGE)
+      if (isRange(stored)) await update($, range, () => stored)
+    } catch (err) {
+      $.ui.log(`could not read the remembered range: ${err instanceof Error ? err.message : String(err)}`)
+    }
+    try {
       await $.command.register({
         name: 'tokens',
         description: 'Show token usage for this session and all time',
@@ -108,8 +116,6 @@ export const register: Register = on => {
     return started
   })
 
-  // Every finished turn (main loop and subagents) triggers a rescan. The numbers
-  // come from the transcripts, never from this event, so nothing is counted twice.
   on('turn.complete', async ($, e, next) => {
     const result = await next(e)
     void refresh($)
@@ -143,8 +149,12 @@ export const register: Register = on => {
     return paneTree(ui, v, {
       surface: e.surface,
       columns: e.props.bodyColumns,
+      range: await read($, range),
+      year: await read($, year),
       onRefresh: () => refresh($, 'scan'),
       onRebuild: () => refresh($, 'rebuild'),
+      onRange: next => selectRange($, next),
+      onYear: y => update($, year, () => y),
     })
   })
 }
