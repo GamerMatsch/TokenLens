@@ -155,3 +155,8 @@ It accepts `--root <projects dir>` and `--ledger <dir>`. `summary` reads the led
 The summary hands the pane ready-to-draw data for all four ranges, under `ranges`: per range the category totals, models, the main/subagent split, stats, top lists, grid cells with their levels, and notes. The pane only draws it.
 
 Ideas for later versions: budget warnings, estimated API cost with an editable price table, and CSV/JSON export. The ledger already keeps every token category per model per day and per 10 minutes, which those features need.
+
+
+## Use of AI
+This is my first Claude Code plugin project. At first, it was just a stupid idea that I wanted to try out with Claude Code, so I vibe-coded almost the entire project.
+Now I actually see potential in it, so maybe I'll try to code the next version all by myself.
