@@ -1,5 +1,3 @@
-// Unit tests for the TokenLens scanner. Run with: node --test tests/
-// Every fixture is synthetic and written to a fresh temp folder.
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
@@ -21,7 +19,7 @@ function sandbox() {
 }
 
 let counter = 0
-/** One assistant line, as Claude Code writes it (content left out on purpose). */
+
 function assistant({ id = `msg_${++counter}`, model = 'claude-test-1', input = 10, output = 20, cw = 30, cr = 40, ts = '2026-11-28T12:00:00.000Z', sessionId = 's1', cwd = '/work/alpha', sidechain = false } = {}) {
   return JSON.stringify({
     type: 'assistant',
@@ -61,9 +59,9 @@ test('classifies main and subagent transcripts on any separator', () => {
 test('deduplicates repeated usage lines of one response, within and across files', () => {
   const { root, ledgerDir } = sandbox()
   const a = assistant({ id: 'msg_A' })
-  // One response written once per content block: three identical usage lines.
+
   write(root, '-p/s1.jsonl', [user(), a, a, a, assistant({ id: 'msg_B' })])
-  // A resumed session copies msg_A into its own transcript.
+
   write(root, '-p/s2.jsonl', [a, assistant({ id: 'msg_C', sessionId: 's2' })])
   const { ledger, stats } = scan({ root, ledgerDir, now: NOW })
   assert.equal(stats.newResponses, 3)
@@ -71,7 +69,7 @@ test('deduplicates repeated usage lines of one response, within and across files
   assert.equal(sum.allTime.totals.responses, 3)
   assert.equal(sum.allTime.totals.total, 300)
   assert.equal(sum.session.totals.responses, 2)
-  // Session totals add up to the all-time total.
+
   const s2 = summarize(ledger, { sessionId: 's2', now: NOW }).session
   assert.equal(sum.session.totals.total + s2.totals.total, sum.allTime.totals.total)
 })
@@ -122,7 +120,7 @@ test('a deleted transcript keeps its history, also through rebuild', () => {
   assert.equal(sum.allTime.totals.responses, 2)
   assert.equal(sum.allTime.sessions, 2)
   assert.equal(sum.allTime.missingTranscripts, 1)
-  // The deleted file's response ID still blocks a copy of it from counting twice.
+
   write(root, '-p/fork.jsonl', [assistant({ sessionId: 'fork', id: 'msg_old' })])
   assert.equal(scan({ root, ledgerDir, now: NOW }).stats.newResponses, 0)
 })
@@ -163,7 +161,7 @@ test('malformed lines are skipped and counted', () => {
   const { root, ledgerDir } = sandbox()
   write(root, '-p/s1.jsonl', ['{"type":"assistant","message":{"usage":', 'not json', assistant(), ''])
   const { stats, ledger } = scan({ root, ledgerDir, now: NOW })
-  assert.equal(stats.malformedLines, 1) // only lines that mention usage are parsed
+  assert.equal(stats.malformedLines, 1)
   assert.equal(summarize(ledger, { now: NOW }).allTime.totals.responses, 1)
 })
 
@@ -191,7 +189,7 @@ test('IDs appended by a crashed scan are dropped on the next load', () => {
   write(root, '-p/s1.jsonl', [assistant({ id: 'msg_1' })])
   scan({ root, ledgerDir, now: NOW })
   const ledger = JSON.parse(fs.readFileSync(path.join(ledgerDir, 'ledger.json'), 'utf8'))
-  // Simulate a crash after appending IDs but before the ledger was committed.
+
   fs.appendFileSync(path.join(ledgerDir, `seen-${ledger.seenGen}.txt`), '1 msg_ghost\n')
   write(root, '-p/s2.jsonl', [assistant({ id: 'msg_ghost', sessionId: 's2' })])
   const { stats } = scan({ root, ledgerDir, now: NOW })
@@ -200,22 +198,22 @@ test('IDs appended by a crashed scan are dropped on the next load', () => {
 
 test('range windows: today, 7 days and 30 days are local days ending today', () => {
   const { root, ledgerDir } = sandbox()
-  const now = new Date(2026, 10, 30, 15, 0, 0).getTime() // local time
+  const now = new Date(2026, 10, 30, 15, 0, 0).getTime()
   const at = daysAgo => new Date(2026, 10, 30 - daysAgo, 12, 0, 0).toISOString()
   write(root, '-p/s1.jsonl', [assistant({ ts: at(0) }), assistant({ ts: at(3) }), assistant({ ts: at(6) }), assistant({ ts: at(7) }), assistant({ ts: at(29) }), assistant({ ts: at(30) }), assistant({ ts: at(100) })])
   const sum = summarize(scan({ root, ledgerDir, now }).ledger, { sessionId: 's1', now })
   assert.equal(sum.history.today.responses, 1)
-  assert.equal(sum.ranges.days7.totals.responses, 3) // 0, 3, 6 days ago; 7 is outside
-  assert.equal(sum.ranges.days30.totals.responses, 5) // ... plus 7 and 29
+  assert.equal(sum.ranges.days7.totals.responses, 3)
+  assert.equal(sum.ranges.days30.totals.responses, 5)
   assert.equal(sum.ranges.allTime.totals.responses, 7)
   assert.equal(sum.ranges.session.totals.responses, 7)
   assert.equal(sum.allTime.earliest, at(100))
-  // 7 Days: one row per day, oldest first, 24 hourly cells each.
+
   const rows = sum.ranges.days7.grid.blocks[0].rows
   assert.deepEqual(rows.map(r => r.date), Array.from({ length: 7 }, (_, i) => localDay(at(6 - i))))
   assert.ok(rows.every(r => r.cells.length === 24))
   assert.equal(rows[6].cells[12][0], 100)
-  // 30 Days: Sunday-first weeks; days before the window are not drawn.
+
   const g = sum.ranges.days30.grid
   assert.equal(new Date(`${g.start}T12:00:00`).getDay(), 0)
   const flat = g.weeks.flat()
@@ -231,22 +229,18 @@ test('top projects and sessions are ranked by total tokens, per range, and hidde
   const sum = summarize(scan({ root, ledgerDir, now: NOW }).ledger, { sessionId: 's1', now: NOW })
   assert.deepEqual(sum.ranges.allTime.topProjects.map(p => p.project), ['/work/b', '/work/a'])
   assert.deepEqual(sum.ranges.allTime.topSessions.map(s => s.id), ['s2', 's3', 's1'])
-  // s2 is from October: not in the 7 / 30 day lists.
+
   assert.deepEqual(sum.ranges.days7.topSessions.map(s => s.id), ['s3', 's1'])
   assert.deepEqual(sum.ranges.days30.topProjects.map(p => [p.project, p.total]), [['/work/b', 160], ['/work/a', 61]])
   assert.equal(sum.ranges.session.topSessions, null)
   assert.equal(sum.ranges.session.topProjects, null)
 })
 
-// ---------------------------------------------------------------- v2: buckets, grids, migration
-
-/** Sum of every drawn cell of a grid, read from the grid itself. */
 function cellSum(grid) {
   const cells = grid.kind === 'hours' ? grid.blocks.flatMap(b => b.rows.flatMap(r => r.cells)) : grid.weeks.flat()
   return cells.reduce((n, c) => n + (Array.isArray(c) ? c[0] : 0), 0)
 }
 
-/** Definition of done: each headline equals its grid, except what a note explains. */
 function assertGridsAddUp(sum) {
   for (const key of ['session', 'days7']) {
     const r = sum.ranges[key]
@@ -260,7 +254,6 @@ function assertGridsAddUp(sum) {
   for (const y of sum.ranges.allTime.years) assert.equal(cellSum(y.grid), y.total, `year ${y.year}`)
 }
 
-/** Turns a v2 ledger on disk into the v1 format TokenLens 0.1 wrote. */
 function downgradeToV1(ledgerDir) {
   const file = path.join(ledgerDir, 'ledger.json')
   const l = JSON.parse(fs.readFileSync(file, 'utf8'))
@@ -281,14 +274,14 @@ test('usage goes into 10-minute buckets, and every headline equals its grid', ()
   const now = new Date(2026, 10, 30, 23, 59, 59).getTime()
   const { ledger } = scan({ root, ledgerDir, now })
   const rec = Object.values(ledger.files).find(r => !r.isSub)
-  assert.equal(Object.keys(rec.buckets).length, 3) // 09:00, 09:10, 23:50
+  assert.equal(Object.keys(rec.buckets).length, 3)
   const sum = summarize(ledger, { sessionId: 's1', now })
   const block = sum.ranges.session.grid.blocks[0]
   assert.equal(block.date, '2026-11-30')
   assert.deepEqual(block.rows.map(r => r.label), [':00', ':10', ':20', ':30', ':40', ':50'])
-  assert.equal(block.rows[0].cells[9][0], 200) // 09:03 and 09:07
+  assert.equal(block.rows[0].cells[9][0], 200)
   assert.equal(block.rows[1].cells[9][0], 100)
-  assert.equal(block.rows[5].cells[9][0], 100) // the subagent at 09:52
+  assert.equal(block.rows[5].cells[9][0], 100)
   assert.equal(block.rows[5].cells[23][0], 100)
   assert.equal(sum.ranges.days7.grid.blocks[0].rows[6].cells[9][0], 400)
   assert.deepEqual(sum.ranges.session.notes, [])
@@ -305,7 +298,7 @@ test('quartile levels: none, one, identical and spread values', async () => {
   assert.deepEqual([same(0), same(5)], [0, 4])
   const spread = levelsFor([1, 2, 3, 4, 5, 6, 7, 8, 1_000_000])
   assert.deepEqual([1, 3, 5, 7, 1_000_000].map(spread), [1, 1, 2, 3, 4])
-  // One huge day does not flatten the rest into level 1.
+
   assert.ok(spread(5) > spread(2))
 })
 
@@ -336,13 +329,13 @@ test('year boundary: 7 Days spans New Year, and each year has its own grid', () 
   const at = sum.ranges.allTime
   assert.deepEqual(at.years.map(y => [y.year, y.total]), [[2027, 200], [2026, 200], [2025, 100]])
   assert.equal(at.defaultYear, 2027)
-  assert.equal(at.totals.total, 500) // categories stay all time
-  // 2027 starts on a Friday: Sunday..Thursday of week 0 are outside the year; days after today are drawn empty.
+  assert.equal(at.totals.total, 500)
+
   const y27 = at.years[0].grid
   assert.deepEqual(y27.weeks[0].slice(0, 5), [null, null, null, null, null])
   assert.deepEqual(y27.weeks[0][5], [100, 40, 4])
   assert.equal(y27.weeks[1][0], 0)
-  assert.equal(y27.weeks.at(-1).filter(c => c === null).length, 1) // Dec 31 2027 is a Friday: that week's Saturday is not drawn
+  assert.equal(y27.weeks.at(-1).filter(c => c === null).length, 1)
   assert.equal(y27.months[0].label, 'Jan')
   assert.equal(y27.months.length, 12)
   assertGridsAddUp(sum)
@@ -354,7 +347,7 @@ test('migration v1 -> v2 keeps every total, backs up first, and keeps deleted tr
   const ts = (d, h) => new Date(2026, 10, d, h, 5, 0).toISOString()
   const a = assistant({ id: 'msg_shared', ts: ts(29, 9) })
   write(root, '-p/s1.jsonl', [a, a, assistant({ ts: ts(30, 10) }), assistant({ ts: ts(28, 11) })])
-  write(root, '-p/s2.jsonl', [a, assistant({ sessionId: 's2', ts: ts(30, 14) })]) // a resumed copy of msg_shared
+  write(root, '-p/s2.jsonl', [a, assistant({ sessionId: 's2', ts: ts(30, 14) })])
   const gone = write(root, '-p/gone.jsonl', [assistant({ sessionId: 'gone', ts: ts(27, 8), cr: 1000 })])
   scan({ root, ledgerDir, now })
   const v1 = downgradeToV1(ledgerDir)
@@ -376,18 +369,18 @@ test('migration v1 -> v2 keeps every total, backs up first, and keeps deleted tr
   assert.deepEqual(after.allTime.totals, before.allTime.totals)
   assert.deepEqual(after.allTime.models, before.allTime.models)
   assert.deepEqual(after.session.totals, before.session.totals)
-  // The deleted transcript counts everywhere but has no hourly detail.
+
   const goneRec = Object.values(ledger.files).find(r => r.sessionId === 'gone')
   assert.deepEqual(goneRec.buckets, {})
   assert.equal(goneRec.noHourly['2026-11-27'][3], 1000)
   assert.equal(after.ranges.days7.grid.missing.noHourly, 1060)
   assert.match(after.ranges.days7.notes.join(' '), /1\.1K tokens in this range have no hourly detail/)
-  assert.equal(cellSum(after.ranges.days30.grid), after.ranges.days30.totals.total) // day level: complete
-  // The resumed copy of msg_shared was not counted again by the re-read.
+  assert.equal(cellSum(after.ranges.days30.grid), after.ranges.days30.totals.total)
+
   const s2 = Object.values(ledger.files).find(r => r.sessionId === 's2')
   assert.equal(Object.values(s2.buckets).reduce((n, v) => n + v[4], 0), 1)
   assertGridsAddUp(after)
-  // Later scans keep working on v2, and a rebuild keeps the deleted record.
+
   const rebuilt = summarize(scan({ root, ledgerDir, rebuild: true, now }).ledger, { sessionId: 's1', now })
   assert.deepEqual(rebuilt.allTime.totals, before.allTime.totals)
   assertGridsAddUp(rebuilt)
@@ -426,7 +419,6 @@ test('summary reads a v1 ledger without writing, and a newer ledger is refused u
 })
 
 test('the summary stays small and fast with several years of data', () => {
-  // Synthetic ledger: 3 years, 1,500 transcripts, every day active, 6 busy hours a day.
   const ledger = { version: 2, nextFile: 1, seenGen: 1, seenCount: 0, files: {}, updatedAt: null }
   const t = [10, 200, 3000, 40000, 1]
   for (let f = 0; f < 1500; f++) {

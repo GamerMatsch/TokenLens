@@ -1,38 +1,18 @@
 #!/usr/bin/env node
-// TokenLens scanner: reads Claude Code transcripts (~/.claude/projects/**/*.jsonl)
-// line by line, keeps a persistent ledger of token usage in ~/.claude/tokenlens/,
-// and prints a compact JSON summary to stdout.
-//
-// Privacy: only metadata (ids, timestamps, model names, cwd, token counts) is read
-// from each line. Message content is never stored or printed. No network access.
-//
-// Usage:
-//   node tokenlens-scan.mjs scan    [--session <id>] [--root <dir>] [--ledger <dir>]
-//   node tokenlens-scan.mjs rebuild [--session <id>] [--root <dir>] [--ledger <dir>]
-//   node tokenlens-scan.mjs summary [--session <id>] [--ledger <dir>]
-//
-// A v1 ledger (TokenLens 0.1) is backed up to backup-v1-<time>/ and migrated
-// to v2 by the first scan or rebuild; `summary` never writes.
-//
-// Exit codes: 0 ok, 1 error (JSON `{ ok: false, error }` on stdout), 2 usage error.
-
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 export const LEDGER_VERSION = 2
-const SLOT_MS = 600_000 // 10-minute UTC buckets
-const CHUNK = 1 << 20 // 1 MiB read chunks
+const SLOT_MS = 600_000
+const CHUNK = 1 << 20
 const LOCK_STALE_MS = 120_000
 const LOCK_WAIT_MS = 25_000
 const PARTIAL_LINE_GRACE_MS = 5 * 60_000
 const USAGE_MARKER = Buffer.from('"usage"')
 const NEWLINE = 0x0a
 
-// ---------------------------------------------------------------- totals
-
-// A totals vector: [input, output, cacheWrite, cacheRead, responses]
 const zero = () => [0, 0, 0, 0, 0]
 const addInto = (a, b) => {
   for (let i = 0; i < 5; i++) a[i] += b[i]
@@ -52,46 +32,34 @@ export const totalsObject = t => ({
 })
 const sumOf = t => t[0] + t[1] + t[2] + t[3]
 
-// ---------------------------------------------------------------- paths
-
 function configDir() {
   return process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude')
 }
 
-/** Local calendar date (YYYY-MM-DD) of an ISO timestamp, in the machine's time zone. */
 export function localDay(ts) {
   const d = new Date(ts)
   if (Number.isNaN(d.getTime())) return null
   return dayKeyOf(d)
 }
 
-/** YYYY-MM-DD of a Date in local time. */
 function dayKeyOf(d) {
   const m = String(d.getMonth() + 1).padStart(2, '0')
   const day = String(d.getDate()).padStart(2, '0')
   return `${d.getFullYear()}-${m}-${day}`
 }
 
-/** The 10-minute UTC bucket an instant falls in. */
 export const slotOf = ms => Math.floor(ms / SLOT_MS)
 
-/** Local midnight of a day key, as a Date (DST safe: built from local fields). */
 function dayDate(key) {
   const [y, m, d] = key.split('-').map(Number)
   return new Date(y, m - 1, d)
 }
-/** The day key `n` local days after `key`. */
+
 export function addDays(key, n) {
   const d = dayDate(key)
   return dayKeyOf(new Date(d.getFullYear(), d.getMonth(), d.getDate() + n))
 }
 
-/**
- * Classifies a transcript path relative to the projects root:
- *   <projectDir>/<sessionId>.jsonl                          main transcript
- *   <projectDir>/<sessionId>/subagents/agent-<id>.jsonl     subagent transcript
- * Works with any platform separator.
- */
 export function classify(root, file) {
   const parts = path.relative(root, file).split(/[\\/]+/)
   const projectDir = parts[0] ?? ''
@@ -132,8 +100,6 @@ function listTranscripts(root) {
   return out
 }
 
-// ---------------------------------------------------------------- io helpers
-
 function readJson(file, fallback) {
   try {
     return JSON.parse(fs.readFileSync(file, 'utf8'))
@@ -143,7 +109,6 @@ function readJson(file, fallback) {
   }
 }
 
-/** Writes a file atomically: temp file in the same folder, fsync, rename. */
 export function writeAtomic(file, data) {
   const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
   const fd = fs.openSync(tmp, 'w')
@@ -156,7 +121,6 @@ export function writeAtomic(file, data) {
   try {
     fs.renameSync(tmp, file)
   } catch (err) {
-    // Windows can refuse a rename over a file another process has open: retry once.
     if (err.code === 'EPERM' || err.code === 'EACCES') {
       sleep(50)
       fs.renameSync(tmp, file)
@@ -173,8 +137,6 @@ function sleep(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 }
 
-// ---------------------------------------------------------------- lock
-
 function pidAlive(pid) {
   try {
     process.kill(pid, 0)
@@ -184,7 +146,6 @@ function pidAlive(pid) {
   }
 }
 
-/** Exclusive lock via O_EXCL create; breaks locks that are stale or whose owner died. */
 export function acquireLock(dir, waitMs = LOCK_WAIT_MS) {
   const lock = path.join(dir, 'ledger.lock')
   const deadline = Date.now() + waitMs
@@ -227,8 +188,6 @@ export function acquireLock(dir, waitMs = LOCK_WAIT_MS) {
   }
 }
 
-// ---------------------------------------------------------------- ledger
-
 function emptyLedger() {
   return {
     version: LEDGER_VERSION,
@@ -257,22 +216,16 @@ function emptyFileRecord(n, info) {
     isMissing: false,
     models: {},
     days: {},
-    // v2: 10-minute UTC slot -> totals, and the day-level usage that has no
-    // slot (records migrated from v1 whose transcript was gone or changed).
+
     buckets: {},
     noHourly: {},
   }
 }
 
-/**
- * Loads the ledger and its seen-ID list. seen-<gen>.txt holds one "fileN id" per
- * line; only the first `seenCount` lines are trusted (a crash between appending
- * IDs and committing the ledger leaves extra lines, which are dropped here).
- */
 function loadLedger(dir) {
   const ledger = readJson(path.join(dir, 'ledger.json'), null) ?? emptyLedger()
   checkVersion(ledger)
-  const seen = new Map() // id -> fileN
+  const seen = new Map()
   const seenFile = path.join(dir, `seen-${ledger.seenGen}.txt`)
   let text = ''
   try {
@@ -292,30 +245,23 @@ function loadLedger(dir) {
     count++
   }
   if (start < text.length || count !== ledger.seenCount) {
-    // Drop uncommitted tail (or repair a short file) by rewriting from what we trust.
     ledger.seenCount = count
     rewriteSeenSameGen(dir, ledger, seen)
   }
   return { ledger, seen }
 }
 
-/** v1 is migrated on the next locked scan; anything newer came from a newer TokenLens. */
 function checkVersion(ledger) {
   if (ledger.version === 1 || ledger.version === LEDGER_VERSION) return
   throw new Error(`ledger version ${ledger.version} was written by a newer TokenLens; update the mod (nothing was changed)`)
 }
 
-/** Reads the ledger without the lock and without repairing anything. */
 function peekLedger(dir) {
   const ledger = readJson(path.join(dir, 'ledger.json'), null) ?? emptyLedger()
   checkVersion(ledger)
   return ledger
 }
 
-/**
- * Copies the v1 ledger and its seen-ID file, byte for byte, into a new
- * backup-v1-<time>/ folder. The folder appears complete or not at all.
- */
 function backupV1(dir, raw) {
   const name = `backup-v1-${new Date().toISOString().replace(/[:.]/g, '-')}`
   const tmp = path.join(dir, `${name}.tmp-${process.pid}`)
@@ -336,22 +282,12 @@ function backupV1(dir, raw) {
   return name
 }
 
-/** All models of one day, summed. */
 const dayVec = models => {
   const t = zero()
   for (const v of Object.values(models)) addInto(t, v)
   return t
 }
 
-/**
- * v1 -> v2 in memory: adds 10-minute buckets to every record. Totals (`models`,
- * `days`) are never touched. A transcript that still exists is read again up to
- * the offset v1 had counted, and a response goes into a bucket only if the
- * seen list says this file owns it, so nothing is counted twice. For each day,
- * the buckets are kept only if they fit inside the stored day total; whatever
- * the buckets do not cover is kept in `noHourly`. So for every day:
- * stored day total = buckets of that day + noHourly[day].
- */
 export function migrateV1(ledger, seen, now = Date.now()) {
   const report = { files: 0, reread: 0, withoutDetail: 0 }
   for (const [file, rec] of Object.entries(ledger.files)) {
@@ -368,7 +304,7 @@ export function migrateV1(ledger, seen, now = Date.now()) {
           file,
           0,
           Math.min(st.size, rec.offset),
-          0, // already counted by v1: a final line without newline is accepted
+          0,
           line => {
             if (line.indexOf(USAGE_MARKER) < 0) return
             let obj
@@ -389,9 +325,7 @@ export function migrateV1(ledger, seen, now = Date.now()) {
           now,
         )
         report.reread++
-      } catch {
-        // Gone or unreadable: this record keeps day-level detail only.
-      }
+      } catch {}
     }
     let isPartial = false
     for (const [day, models] of Object.entries(rec.days)) {
@@ -426,11 +360,6 @@ function rewriteSeenSameGen(dir, ledger, seen) {
   ledger.seenCount = seen.size
 }
 
-/**
- * Commits a scan. Appending (the common case) adds new lines to the current
- * seen file, then writes the ledger. A rewrite (rebuild or a replaced file)
- * writes a new generation file and switches the ledger to it in one rename.
- */
 function commit(dir, ledger, seen, appended, needsRewrite) {
   ledger.updatedAt = new Date().toISOString()
   if (needsRewrite) {
@@ -457,12 +386,6 @@ function commit(dir, ledger, seen, appended, needsRewrite) {
   writeAtomic(path.join(dir, 'ledger.json'), JSON.stringify(ledger))
 }
 
-// ---------------------------------------------------------------- parsing
-
-/**
- * Extracts the usage record of one transcript line, or null. Reads only
- * metadata fields; content is never touched beyond JSON parsing.
- */
 export function usageOf(obj) {
   if (!obj || obj.type !== 'assistant') return null
   const msg = obj.message
@@ -475,7 +398,7 @@ export function usageOf(obj) {
     num(u.cache_read_input_tokens),
     1,
   ]
-  if (sumOf(t) === 0) return null // synthetic or empty responses
+  if (sumOf(t) === 0) return null
   const id = (typeof msg.id === 'string' && msg.id) || (typeof obj.requestId === 'string' && `req:${obj.requestId}`) || (typeof obj.uuid === 'string' && `uuid:${obj.uuid}`)
   if (!id) return null
   return {
@@ -490,12 +413,6 @@ export function usageOf(obj) {
 
 const num = v => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0)
 
-/**
- * Reads complete lines of `file` from byte `offset`. Calls `onLine(buf)` for
- * each complete line and returns the offset after the last newline consumed.
- * A trailing line without newline is left for the next scan unless the file has
- * been quiet for a while and the line parses (a writer that died mid-session).
- */
 function readLines(file, offset, size, mtimeMs, onLine, now) {
   const fd = fs.openSync(file, 'r')
   let pos = offset
@@ -537,8 +454,6 @@ function readLines(file, offset, size, mtimeMs, onLine, now) {
   return consumed
 }
 
-// ---------------------------------------------------------------- scanning
-
 function bump(map, key, t) {
   addInto((map[key] ??= zero()), t)
 }
@@ -547,17 +462,11 @@ function removeFileIds(seen, n) {
   for (const [id, owner] of seen) if (owner === n) seen.delete(id)
 }
 
-/**
- * Scans transcripts under `root` into the ledger. `rebuild` reprocesses every
- * transcript that still exists from byte 0 while keeping the records (and seen
- * IDs) of transcripts that no longer exist.
- */
 export function scan({ root, ledgerDir, rebuild = false, now = Date.now(), failBeforeCommit = false }) {
   fs.mkdirSync(ledgerDir, { recursive: true })
   const release = acquireLock(ledgerDir)
   if (!release) return { ledger: peekLedger(ledgerDir), stats: { isBusy: true } }
   try {
-    // A v1 ledger is backed up as it is on disk, before anything repairs it.
     const raw = readJson(path.join(ledgerDir, 'ledger.json'), null)
     if (raw) checkVersion(raw)
     const backup = raw && raw.version === 1 ? backupV1(ledgerDir, raw) : null
@@ -576,8 +485,6 @@ export function scan({ root, ledgerDir, rebuild = false, now = Date.now(), failB
       if (rec.isMissing) stats.missingFiles++
     }
 
-    // Stat everything first, so rebuild can process files oldest first: the
-    // original of a resumed or forked session then claims its responses.
     const entries = []
     for (const file of found) {
       let st
@@ -602,7 +509,6 @@ export function scan({ root, ledgerDir, rebuild = false, now = Date.now(), failB
       let rec = ledger.files[file]
       const ino = st.ino ? String(st.ino) : null
       if (rec && (st.size < rec.offset || (rec.ino && ino && rec.ino !== ino))) {
-        // Truncated or replaced: forget what this file contributed and read it again.
         removeFileIds(seen, rec.n)
         needsRewrite = true
         stats.replacedFiles++
@@ -656,7 +562,6 @@ export function scan({ root, ledgerDir, rebuild = false, now = Date.now(), failB
       rec.mtimeMs = st.mtimeMs
     }
 
-    // Test hook: simulates a crash after all work, before the one atomic commit.
     if (failBeforeCommit) throw new Error('simulated crash before commit')
     commit(ledgerDir, ledger, seen, appended, needsRewrite)
     return { ledger, stats }
@@ -665,14 +570,11 @@ export function scan({ root, ledgerDir, rebuild = false, now = Date.now(), failB
   }
 }
 
-// ---------------------------------------------------------------- summary
-
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
-/** The Session grid shows at most this many days, newest first. */
+
 export const MAX_SESSION_DAYS = 7
 
-/** 1234 -> "1.2K" (same rules as the mod's formatter). */
 function compact(n) {
   const abs = Math.abs(n)
   const fmt = (v, unit) => `${(v >= 100 ? v.toFixed(0) : v.toFixed(1)).replace(/\.0$/, '')}${unit}`
@@ -683,17 +585,11 @@ function compact(n) {
   return String(Math.round(n))
 }
 
-/** "2026-11-30" -> "Mon 30 Nov". */
 export function dayLabel(key) {
   const d = dayDate(key)
   return `${WEEKDAYS[d.getDay()]} ${d.getDate()} ${MONTHS[d.getMonth()]}`
 }
 
-/**
- * Intensity levels from the quartiles of the non-zero values of one grid, so
- * one huge day does not flatten the rest: 0 for zero, else 1-4. With a single
- * value, or all values equal, every non-zero cell is level 4.
- */
 export function levelsFor(values) {
   const nz = values.filter(v => v > 0).sort((a, b) => a - b)
   if (nz.length === 0) return () => 0
@@ -705,14 +601,13 @@ export function levelsFor(values) {
   return v => (v <= 0 ? 0 : v <= q1 ? 1 : v <= q2 ? 2 : v <= q3 ? 3 : 4)
 }
 
-/** Turns raw [total, cacheRead] cells into drawn cells: 0, or [total, cacheRead, level]. */
 function finishCells(raw) {
   const level = levelsFor(raw.filter(Boolean).map(c => c[0]))
   return c => (c === null ? null : c[0] > 0 ? [c[0], c[1], level(c[0])] : 0)
 }
 
 const recBuckets = rec => rec.buckets ?? {}
-/** v1 records (read without migrating) have no buckets: all their days lack hourly detail. */
+
 const recNoHourly = rec => {
   if (rec.buckets) return rec.noHourly ?? {}
   const out = {}
@@ -720,10 +615,6 @@ const recNoHourly = rec => {
   return out
 }
 
-/**
- * Sums records over all their usage (`window` null) or over the local days
- * from..to. Records with nothing in the window are left out.
- */
 function collect(recs, window) {
   const c = { totals: zero(), models: {}, main: zero(), sub: zero(), agents: 0, perDay: {}, perSession: new Map(), recs: [] }
   for (const rec of recs) {
@@ -810,11 +701,6 @@ function baseRange(key, title, headline, c, info, withTops) {
   }
 }
 
-/**
- * Hour grid from the 10-minute buckets, converted to local time here (so a
- * DST change day simply has an empty or a doubled hour). `slotMinutes` 60: one
- * row per day; 10: one block per day with six rows (:00 ... :50).
- */
 function hourGrid(recs, dayKeys, slotMinutes) {
   const nRows = slotMinutes === 10 ? 6 : 1
   const index = new Map(dayKeys.map(k => [k, Array.from({ length: nRows }, () => Array.from({ length: 24 }, () => [0, 0]))]))
@@ -853,11 +739,6 @@ function hourGrid(recs, dayKeys, slotMinutes) {
   return { kind: 'hours', slotMinutes, blocks, total: blocks.reduce((n, b) => n + b.total, 0) }
 }
 
-/**
- * Calendar grid: one column per week (Sunday to Saturday), one cell per local
- * day. Days outside from..to are null (not drawn); days after today are 0
- * (drawn empty).
- */
 function calendarGrid(perDay, from, to, today) {
   const start = addDays(from, -dayDate(from).getDay())
   const raw = []
@@ -891,7 +772,6 @@ const sumNoHourly = (recs, days) => {
   return n
 }
 
-/** Explains every token the headline has that the grid does not. */
 function gridNotes(range, grid, noHourly, hidden) {
   const notes = []
   if (hidden.days > 0) notes.push(`${hidden.days} older day${hidden.days === 1 ? '' : 's'} of this session not shown (${compact(hidden.total)} tokens).`)
@@ -902,12 +782,10 @@ function gridNotes(range, grid, noHourly, hidden) {
   return notes
 }
 
-/** Builds the JSON summary the mod renders. Pure: reads only the ledger. */
 export function summarize(ledger, { sessionId = null, now = Date.now() } = {}) {
   const recs = Object.values(ledger.files)
   const today = dayKeyOf(new Date(now))
 
-  // Per-session facts: project (main transcript first), first/last use, agents.
   const info = new Map()
   let earliest = null
   let missing = 0
@@ -922,7 +800,6 @@ export function summarize(ledger, { sessionId = null, now = Date.now() } = {}) {
     if (rec.last && (!s.last || rec.last > s.last)) s.last = rec.last
   }
 
-  // Session
   const sessionRecs = sessionId ? recs.filter(r => r.sessionId === sessionId) : []
   const sc = collect(sessionRecs, null)
   const session = baseRange('session', 'Session', 'in this session', sc, info, false)
@@ -940,7 +817,6 @@ export function summarize(ledger, { sessionId = null, now = Date.now() } = {}) {
     })
   }
 
-  // 7 Days: hour grid, one row per day, oldest first.
   const from7 = addDays(today, -6)
   const c7 = collect(recs, { from: from7, to: today })
   const days7 = baseRange('days7', '7 Days', 'in the last 7 days', c7, info, true)
@@ -950,13 +826,11 @@ export function summarize(ledger, { sessionId = null, now = Date.now() } = {}) {
     days7.notes = gridNotes(days7, days7.grid, sumNoHourly(c7.recs, keys), { days: 0, total: 0 })
   }
 
-  // 30 Days: calendar weeks.
   const from30 = addDays(today, -29)
   const c30 = collect(recs, { from: from30, to: today })
   const days30 = baseRange('days30', '30 Days', 'in the last 30 days', c30, info, true)
   days30.grid = calendarGrid(c30.perDay, from30, today, today)
 
-  // All Time: totals over everything; one calendar per year with data.
   const ca = collect(recs, null)
   const allTimeRange = baseRange('allTime', 'All Time', 'all time', ca, info, true)
   const yearSet = new Set()
@@ -1011,8 +885,6 @@ export function summarize(ledger, { sessionId = null, now = Date.now() } = {}) {
   }
 }
 
-// ---------------------------------------------------------------- cli
-
 function parseArgs(argv) {
   const [cmd, ...rest] = argv
   const opts = { cmd }
@@ -1045,7 +917,6 @@ export function main(argv) {
     let ledger
     let stats = null
     if (opts.cmd === 'summary') {
-      // Read-only: a v1 ledger is summarized as is (no hourly detail) and left alone.
       ledger = peekLedger(ledgerDir)
     } else {
       ;({ ledger, stats } = scan({ root, ledgerDir, rebuild: opts.cmd === 'rebuild' }))

@@ -1,6 +1,3 @@
-// Mod tests: run with `claude plugin test .`
-// The scanner process is stubbed: these tests cover the hooks, the status line,
-// the range buttons and the pane on every surface. tests/*.test.mjs cover the scanner.
 import { expect, test } from 'claude-code/testing'
 import type { Engine, TestBody } from 'claude-code/testing'
 
@@ -24,7 +21,6 @@ const ZERO = totals(0, 0, 0, 0, 0)
 const cell = (v: number, level: 1 | 2 | 3 | 4 = 4): Cell => (v > 0 ? [v, Math.round(v * 0.8), level] : 0)
 const hours = (hot: Record<number, number>): Cell[] => Array.from({ length: 24 }, (_, h) => cell(hot[h] ?? 0))
 
-/** Session grid: one day, activity at 09:00-09:20. */
 function sessionGrid(): HourGrid {
   const rows = [':00', ':10', ':20', ':30', ':40', ':50'].map((label, i) => {
     const cells = hours(i < 2 ? { 9: 600_050 } : {})
@@ -39,7 +35,6 @@ function weekGrid(): HourGrid {
   return { kind: 'hours', slotMinutes: 60, blocks: [{ date: null, label: '', total: 2_000_000, rows }], total: 2_000_000 }
 }
 
-/** Calendar cells for from..to (Sunday-first weeks), `value` on every in-range day. */
 function calendar(from: string, to: string, value: (key: string) => number): CalendarGrid {
   const utc = (k: string) => Date.UTC(Number(k.slice(0, 4)), Number(k.slice(5, 7)) - 1, Number(k.slice(8, 10)))
   const key = (t: number) => new Date(t).toISOString().slice(0, 10)
@@ -140,7 +135,6 @@ const PANE = {
   },
 } as const
 
-/** Stubs the engine beneath the mod; `scanner` decides what each process run answers. */
 function engine(on: On, scanner: (argv: readonly string[]) => { stdout: string; exitCode?: number } | 'missing', stored: Record<string, unknown> = {}) {
   const status: (string | undefined)[] = []
   const runs: string[][] = []
@@ -249,7 +243,7 @@ test('each range button switches everything below it, without scanning', async (
   expect(await ui.find({ type: 'Text', text: '2,001,060 tokens in the last 7 days' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /^1\.1K tokens in this range have no hourly detail/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: 'Top sessions' })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: '2,001,060' })).toBeDefined() // the category total follows
+  expect(await ui.find({ type: 'Text', text: '2,001,060' })).toBeDefined()
   expect((await ui.find({ type: 'Button', key: 'range-days7' }))?.props.label).toBe('● 7 Days')
   expect((await ui.find({ type: 'Button', key: 'range-session' }))?.props.label).toBe('Session')
   expect(String((await ui.find({ type: 'Svg' }))?.props.source)).toContain('Mon 30 Nov 09:00–10:00 · 2,000,000 tokens')
@@ -284,8 +278,8 @@ test('the remembered range is restored in a new session', async ($, on) => {
   await $.command.run(tokens('refresh'))
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await ui.find({ type: 'Text', text: '30,000,000 tokens in the last 30 days' })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^Mon/ })).toBeDefined() // weekday labels of the calendar
-  expect(await ui.find({ type: 'Text', text: /^Weeks from: 1 Nov 7M/ })).toBeDefined() // totals as text without hover
+  expect(await ui.find({ type: 'Text', text: /^Mon/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Weeks from: 1 Nov 7M/ })).toBeDefined()
   await ui.unmount()
 })
 
@@ -332,7 +326,7 @@ test('worst-case SVGs stay under the size limit and use only grays', () => {
   }))
   const session = hourSvg({ kind: 'hours', slotMinutes: 10, blocks, total: 0 }, 960)
   expect(session.source.length).toBeLessThan(SVG_LIMIT)
-  expect(session.note).toBe(null) // all seven days fit
+  expect(session.note).toBe(null)
   const year = calendarSvg(calendar('2024-01-01', '2024-12-31', () => big), 960, false)
   expect(year.source.length).toBeLessThan(SVG_LIMIT)
   expect(year.source.match(/<title>/g)?.length).toBe(366)
@@ -341,7 +335,7 @@ test('worst-case SVGs stay under the size limit and use only grays', () => {
     for (const c of colors) expect(['#888', '#000', '#fff', '#6b6b6b', '#a0a0a0']).toContain(c)
     expect(source).not.toMatch(/<script|on[a-z]+=/i)
   }
-  // A narrow pane draws the most recent weeks of a year rather than clipping.
+
   const narrow = calendarSvg(calendar('2024-01-01', '2024-12-31', () => big), 280, false)
   expect(narrow.note).toMatch(/^Showing the last \d+ weeks/)
 })

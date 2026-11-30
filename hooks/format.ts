@@ -1,7 +1,5 @@
-// Pure formatting helpers shared by the status line, the pane and the text output.
 import type { CalendarGrid, Cell, HourGrid, Summary, Totals } from '../types'
 
-/** 1234 -> "1.2K", 1234567 -> "1.2M", 2.5e9 -> "2.5B". */
 export function compact(n: number): string {
   const abs = Math.abs(n)
   const fmt = (v: number, unit: string) => {
@@ -15,7 +13,6 @@ export function compact(n: number): string {
   return String(Math.round(n))
 }
 
-/** 1234567 -> "1,234,567" (locale independent, so tests are stable). */
 export function grouped(n: number): string {
   return Math.round(n)
     .toString()
@@ -34,12 +31,10 @@ export function statusLine(summary: Summary | null): string {
   return `Session ${compact(session)} · All time ${compact(summary.allTime.totals.total)}`
 }
 
-/** "2026-11-05T18:52:37Z" -> "2026-11-05"; null-safe. */
 export function day(ts: string | null | undefined): string {
   return ts ? ts.slice(0, 10) : '—'
 }
 
-/** Last two path segments of a project folder, for narrow panes. */
 export function shortPath(p: string | null | undefined): string {
   if (!p) return 'unknown'
   const parts = p.split(/[\\/]+/).filter(Boolean)
@@ -54,10 +49,6 @@ export const CATEGORIES: { key: keyof Totals; label: string }[] = [
   { key: 'total', label: 'Total' },
 ]
 
-// ---------------------------------------------------------------- dates
-// Day keys (YYYY-MM-DD) are calendar dates: computed in UTC so no time zone or
-// DST change can shift them.
-
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
 
@@ -68,7 +59,6 @@ export function addDaysKey(key: string, n: number): string {
   return new Date(Date.UTC(y, m - 1, d + n)).toISOString().slice(0, 10)
 }
 
-/** "2026-11-30" -> "Mon 30 Nov 2026" (or without the year). */
 export function dateLabel(key: string, withYear = true): string {
   const [y, m, d] = keyParts(key)
   const wd = new Date(Date.UTC(y, m - 1, d)).getUTCDay()
@@ -77,8 +67,6 @@ export function dateLabel(key: string, withYear = true): string {
 
 const hh = (h: number) => String(h).padStart(2, '0')
 
-// ---------------------------------------------------------------- grid cells
-
 export const LEVEL_CHARS = ['·', '░', '▒', '▓', '█'] as const
 export const LEGEND_TEXT = `Less ${LEVEL_CHARS.join(' ')} More`
 
@@ -86,7 +74,6 @@ const levelOf = (c: Cell): number => (Array.isArray(c) ? c[2] : 0)
 const totalOf = (c: Cell): number => (Array.isArray(c) ? c[0] : 0)
 const readOf = (c: Cell): number => (Array.isArray(c) ? c[1] : 0)
 
-/** Quartile levels of the non-zero values (same rule as the scanner), for merged cells. */
 export function levelsFor(values: number[]): (v: number) => number {
   const nz = values.filter(v => v > 0).sort((a, b) => a - b)
   if (nz.length === 0) return () => 0
@@ -95,11 +82,6 @@ export function levelsFor(values: number[]): (v: number) => number {
   const [q1, q2, q3] = [q(0.25), q(0.5), q(0.75)]
   return v => (v <= 0 ? 0 : v <= q1 ? 1 : v <= q2 ? 2 : v <= q3 ? 3 : 4)
 }
-
-// ---------------------------------------------------------------- SVG
-// Strictly monochrome: five gray levels. With no color-scheme hint the fills are
-// one neutral gray at rising opacity, readable on light and dark; where the
-// surface reports its scheme, darker (light) or lighter (dark) grays take over.
 
 export const SVG_LIMIT = 131_072
 
@@ -124,7 +106,6 @@ function svgDoc(width: number, height: number, cell: number, body: string): stri
   )
 }
 
-// Cell ids carry their size: several of these SVGs inlined in one page stay apart.
 function useCell(x: number, y: number, size: number, c: Cell, tip: () => string): string {
   if (c === null) return ''
   const head = `<use href="#tl-c${size}" x="${x}" y="${y}" class="l${levelOf(c)}"`
@@ -139,12 +120,6 @@ function legend(x: number, y: number, cell: number): string {
 
 const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v))
 
-/**
- * Hour grid as SVG: 24 columns of hours. Session: one block per day, six
- * 10-minute rows each; 7 Days: one row per day. Row totals on the right, so
- * the numbers are readable without hover. Drops the oldest blocks if the
- * markup would pass the size limit.
- */
 export function hourSvg(grid: HourGrid, widthPx: number): { source: string; note: string | null } {
   const pad = 10
   const gutter = 66
@@ -189,11 +164,6 @@ export function hourSvg(grid: HourGrid, widthPx: number): { source: string; note
   return { source, note: dropped > 0 ? `${dropped} more day${dropped === 1 ? '' : 's'} not drawn to keep the chart small.` : null }
 }
 
-/**
- * Calendar grid as SVG: one column per week (Sunday on top), month labels,
- * Mon/Wed/Fri labels. `large` for 30 Days. When the pane is too narrow for
- * every week, only the most recent weeks are drawn, with a note.
- */
 export function calendarSvg(grid: CalendarGrid, widthPx: number, large: boolean): { source: string; note: string | null } {
   const pad = 10
   const gutter = 28
@@ -226,11 +196,8 @@ export function calendarSvg(grid: CalendarGrid, widthPx: number, large: boolean)
   }
 }
 
-// ---------------------------------------------------------------- text grids (terminal)
-
 const charOf = (c: Cell): string => (c === null ? ' ' : (LEVEL_CHARS[levelOf(c)] ?? '·'))
 
-/** Merges hourly cells into 2-hour cells and recomputes their levels. */
 function mergeHours(rows: Cell[][]): Cell[][] {
   const merged = rows.map(cells =>
     Array.from({ length: 12 }, (_, i) => {
@@ -245,7 +212,6 @@ function mergeHours(rows: Cell[][]): Cell[][] {
 
 export type TextGrid = { lines: { key: string; text: string; isDim?: boolean; isBold?: boolean }[]; note: string | null }
 
-/** Hour grid in shade characters, narrowed to dense or 2-hour columns as needed. */
 export function hourText(grid: HourGrid, columns: number): TextGrid {
   const label = 11
   const totalW = 7
@@ -274,7 +240,6 @@ export function hourText(grid: HourGrid, columns: number): TextGrid {
   return { lines, note: mode === 'two-hour' ? 'Narrow pane: one column per two hours.' : null }
 }
 
-/** Calendar grid in shade characters; only the most recent weeks if the pane is narrow. */
 export function calendarText(grid: CalendarGrid, columns: number, large: boolean): TextGrid {
   const label = 4
   const cw = large ? 3 : columns >= label + 2 * grid.weeks.length ? 2 : 1
@@ -299,10 +264,6 @@ export function calendarText(grid: CalendarGrid, columns: number, large: boolean
   return { lines, note: first > 0 ? `Narrow pane: showing the last ${weeks.length} weeks.` : null }
 }
 
-/**
- * Totals as text for surfaces without hover: per week (30 Days) or per month
- * (a year), skipping empty ones.
- */
 export function calendarTotals(grid: CalendarGrid, by: 'week' | 'month'): string {
   const parts: string[] = []
   if (by === 'week') {
@@ -325,7 +286,6 @@ export function calendarTotals(grid: CalendarGrid, by: 'week' | 'month'): string
   return parts.length ? `By month: ${parts.join(' · ')}` : ''
 }
 
-/** Plain-text report for the terminal transcript and headless runs. */
 export function textReport(summary: Summary): string {
   const s = summary.session?.totals
   const a = summary.allTime.totals

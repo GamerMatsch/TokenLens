@@ -1,7 +1,3 @@
-// Pane drawing: range buttons, a monochrome activity grid and the totals of the
-// selected range. One tree for every surface: the grid is SVG where the surface
-// draws Svg (desktop, VS Code, mobile) and shade characters in the terminal.
-// Everything shown below the range buttons comes from that one range.
 import type { Elements, RenderChildren, RenderSurface } from 'claude-code'
 
 import type { RangeKey, RangeView, Totals, View } from '../types'
@@ -41,7 +37,6 @@ export type PaneContext = {
   onYear: (year: number) => Promise<unknown>
 }
 
-/** Pixel width for the SVG, from the pane's columns; the surface scales it down if needed. */
 const svgWidth = (columns: number) => Math.max(280, Math.min(960, Math.round(columns * 8)))
 
 export function paneTree(ui: Ui, view: View | undefined, ctx: PaneContext) {
@@ -144,7 +139,6 @@ export function paneTree(ui: Ui, view: View | undefined, ctx: PaneContext) {
   const canSvg = ctx.surface !== 'terminal' && 'Svg' in ui
   const notes: string[] = [...r.notes]
 
-  // ------------------------------------------------------------ grid
   let gridBlock: RenderChildren = null
   const grid = yearView ? yearView.grid : r.grid
   if (!isEmpty && grid) {
@@ -176,7 +170,7 @@ export function paneTree(ui: Ui, view: View | undefined, ctx: PaneContext) {
         </Box>
       )
     }
-    // Without hover, every total the grid holds is also given as text.
+
     if (!hasHover && grid.kind === 'calendar') {
       const text = calendarTotals(grid, yearView ? 'month' : 'week')
       if (text) notes.unshift(text)
@@ -207,7 +201,6 @@ export function paneTree(ui: Ui, view: View | undefined, ctx: PaneContext) {
     )
   }
 
-  // ------------------------------------------------------------ sections
   const section = (key: string, title: string, children: RenderChildren) => (
     <Box key={key} flexDirection="column" marginTop={1}>
       <Text bold>{title}</Text>
@@ -279,4 +272,3 @@ export function paneTree(ui: Ui, view: View | undefined, ctx: PaneContext) {
     </Box>
   )
 }
-
