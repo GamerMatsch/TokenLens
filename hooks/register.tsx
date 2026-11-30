@@ -7,13 +7,25 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Summary, View } from '../types'
+import type { RangeKey, Summary, View } from '../types'
 import { statusLine, textReport } from './format'
-import { paneTree } from './view'
+import { RANGES, paneTree } from './view'
 
 const PANE = 'tokenlens'
 const TITLE = 'TokenLens'
-const view = atom({ plugin: 'tokenlens', key: 'view' } as const, { phase: 'loading', summary: null, error: null, scannedAt: null }, { shape: 'view-1' })
+// view-2: the summary carries `ranges` (TokenLens 0.2); a view-1 value is dropped.
+const view = atom({ plugin: 'tokenlens', key: 'view' } as const, { phase: 'loading', summary: null, error: null, scannedAt: null }, { shape: 'view-2' })
+const range = atom({ plugin: 'tokenlens', key: 'range' } as const, 'session', { shape: 'range-1' })
+const year = atom({ plugin: 'tokenlens', key: 'year' } as const, null, { shape: 'year-1' })
+const STORE_RANGE = 'range'
+
+const isRange = (v: unknown): v is RangeKey => RANGES.some(r => r.key === v)
+
+/** Selecting a range only changes state: no scan, no model call. Remembered across sessions. */
+async function selectRange($: EngineInterface, next: RangeKey): Promise<void> {
+  await update($, range, () => next)
+  await $.store.set(STORE_RANGE, next).catch(err => $.ui.log(`could not remember the range: ${err instanceof Error ? err.message : String(err)}`))
+}
 
 type Mode = 'scan' | 'rebuild'
 
@@ -97,6 +109,12 @@ export const register: Register = on => {
     $.ui.status(statusLine(null))
     void refresh($)
     try {
+      const stored = await $.store.get(STORE_RANGE)
+      if (isRange(stored)) await update($, range, () => stored)
+    } catch (err) {
+      $.ui.log(`could not read the remembered range: ${err instanceof Error ? err.message : String(err)}`)
+    }
+    try {
       await $.command.register({
         name: 'tokens',
         description: 'Show token usage for this session and all time',
@@ -143,8 +161,12 @@ export const register: Register = on => {
     return paneTree(ui, v, {
       surface: e.surface,
       columns: e.props.bodyColumns,
+      range: await read($, range),
+      year: await read($, year),
       onRefresh: () => refresh($, 'scan'),
       onRebuild: () => refresh($, 'rebuild'),
+      onRange: next => selectRange($, next),
+      onYear: y => update($, year, () => y),
     })
   })
 }
